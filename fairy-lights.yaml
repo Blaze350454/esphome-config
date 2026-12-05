@@ -1,0 +1,112 @@
+# Fairy Lights - warm-white 5 V USB fairy string, dimmed by an ESP32-C3 SuperMini.
+# GPIO0 -> 220R -> IRLB8721 gate (10K gate pull-down), low-side switch on the string's minus.
+# Drawing: Schematic App "Fairy Light Controllers" (stripboard). Created 2026-12-05.
+#
+# Boot is safe: GPIO0 is not a strapping pin on the C3, and the 10K pull-down holds the
+# gate low until the light restores, so the string stays dark through a flash or reboot.
+
+esphome:
+  name: fairy-lights
+  friendly_name: Fairy Lights
+
+esp32:
+  board: esp32-c3-devkitm-1
+
+wifi:
+  networks:
+    - ssid: !secret wifi_ssid
+      password: !secret wifi_password
+      priority: 10
+      manual_ip:
+        static_ip: 192.168.2.243
+        gateway: 192.168.2.1
+        subnet: 255.255.255.0
+        dns1: 192.168.2.1
+    - ssid: !secret wifi_ssid_grow
+      password: !secret wifi_password_grow
+      priority: 0
+      manual_ip:
+        static_ip: 192.168.2.243
+        gateway: 192.168.2.1
+        subnet: 255.255.255.0
+        dns1: 192.168.2.1
+  ap:
+    ssid: "Fairy-Lights Fallback Hotspot"
+    password: !secret fairy_lights_ap_password
+
+captive_portal:
+
+logger:
+
+api:
+  encryption:
+    key: !secret fairy_lights_api_key
+
+ota:
+  - platform: esphome
+    # Bare encryption: reuses fairy_lights_api_key (house standard since 2026-09-20).
+    encryption:
+
+# The SuperMini's blue LED (GPIO8, lit when low): blinks while WiFi or HA is not connected.
+status_led:
+  pin:
+    number: GPIO8
+    inverted: true
+    # Strapping pin, but the board's own LED and pull-up already sit on it; only driven after boot.
+    ignore_strapping_warning: true
+
+output:
+  - platform: ledc
+    id: fairy_pwm
+    pin: GPIO0
+    # 19.5 kHz: above hearing, no flicker on phone cameras, and still 12-bit dimming steps.
+    frequency: 19531Hz
+
+light:
+  - platform: monochromatic
+    name: None            # the light is the device itself: light.fairy_lights
+    id: fairy
+    output: fairy_pwm
+    restore_mode: RESTORE_DEFAULT_OFF
+    default_transition_length: 1s
+    gamma_correct: 2.8
+    effects:
+      - pulse:
+          name: Breathe
+          transition_length: 2.5s
+          update_interval: 2.5s
+          min_brightness: 5%
+          max_brightness: 100%
+      - pulse:
+          name: Pulse
+          transition_length: 0.5s
+          update_interval: 0.5s
+          min_brightness: 10%
+          max_brightness: 100%
+      - strobe:
+          name: Flash
+          colors:
+            - state: true
+              brightness: 100%
+              duration: 250ms
+            - state: false
+              duration: 250ms
+      - flicker:
+          name: Candle
+          alpha: 94%
+          intensity: 12%
+
+sensor:
+  - platform: wifi_signal
+    name: WiFi Signal
+    update_interval: 60s
+  - platform: uptime
+    name: Uptime
+
+text_sensor:
+  - platform: version
+    name: ESPHome Version
+
+button:
+  - platform: restart
+    name: Restart
