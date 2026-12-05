@@ -6,7 +6,7 @@
 # gate low until the light restores, so the string stays dark through a flash or reboot.
 
 esphome:
-  name: fairy-lights
+  name: fairy-lights-kitchen
   friendly_name: Fairy Lights Kitchen
 
 esp32:
@@ -31,7 +31,7 @@ wifi:
         subnet: 255.255.255.0
         dns1: 192.168.2.1
   ap:
-    ssid: "Fairy-Lights Fallback Hotspot"
+    ssid: "Fairy-Lights-Kitchen Fallback"
     password: !secret fairy_lights_ap_password
 
 captive_portal:
