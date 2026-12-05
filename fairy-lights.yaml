@@ -1,4 +1,4 @@
-# Fairy Lights - warm-white 5 V USB fairy string, dimmed by an ESP32-C3 SuperMini.
+# Fairy Lights Kitchen - warm-white 5 V USB fairy string, dimmed by an ESP32-C3 SuperMini.
 # GPIO0 -> 220R -> IRLB8721 gate (10K gate pull-down), low-side switch on the string's minus.
 # Drawing: Schematic App "Fairy Light Controllers" (stripboard). Created 2026-12-05.
 #
@@ -7,7 +7,7 @@
 
 esphome:
   name: fairy-lights
-  friendly_name: Fairy Lights
+  friendly_name: Fairy Lights Kitchen
 
 esp32:
   board: esp32-c3-devkitm-1
@@ -64,7 +64,7 @@ output:
 
 light:
   - platform: monochromatic
-    name: None            # the light is the device itself: light.fairy_lights
+    name: None            # the light is the device itself: light.fairy_lights_kitchen
     id: fairy
     output: fairy_pwm
     restore_mode: RESTORE_DEFAULT_OFF
