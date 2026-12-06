@@ -1,0 +1,421 @@
+# Desolder Tool - Anesty ZD-915 desoldering gun on an ESP32-C3 SuperMini (PID controller).
+# Hardware: Schematic App "Desolder Tool" (one 74 x 100 stripboard, commit 6b01aae, 2026-12-06).
+#   GPIO5 CS, GPIO6 MOSI, GPIO7 MISO, GPIO10 SCK -> MAX31856 (thermocouple)
+#   GPIO3  <- MAX31856 FLT (open drain, low = fault; also clamps the heater gate via D1 in hardware)
+#   GPIO20 <- gun trigger (to GND)        GPIO1 -> R1 2.2k -> Q1 IRLB3034 heater (R2 100k pull-down)
+#   GPIO0  -> R3 100R -> Q2 IRLB3034 vacuum solenoid (R4 100k pull-down)     GPIO8 = board LED
+# Created 2026-12-06.
+#
+# Safety, in order of what acts first:
+#   1. Hardware: MAX31856 FLT pulls the heater gate low through D1 on open / short / out-of-range.
+#   2. Firmware gate (every 100 ms and on every PID write): heater output is 0 unless the gun is
+#      ON, the last good thermocouple reading is < 1.5 s old, FLT is clear and the tip is below
+#      ${max_temp} C. A fault also switches the gun OFF and names the reason in "Status".
+#   3. Runaway check: more than 50 C below target and heating near the duty cap for ${runaway_s} s
+#      without a ${runaway_rise} C rise trips it (thermocouple fallen out of the heater).
+#   4. Idle off: no trigger press for "Idle Off" minutes switches the gun off.
+#   5. Boot: the gun always starts OFF; R2 / R4 hold both gates low until firmware runs.
+#   6. Duty cap: ${cold_cap_default} % below ${ramp_lo} C (cold heater ~1.45 ohm = 16.5 A at 24 V), rising to the
+#      "Max Duty Hot" number by ${ramp_hi} C. Both caps are adjustable in HA.
+# Not covered: a HUNG (not reset) ESP stops requesting conversions, so FLT goes blind to
+# over-temperature. The task watchdog normally resets a hung C3, and a reset is safe.
+
+substitutions:
+  name: desolder-tool
+  tc_type: "K"            # UNCONFIRMED - the ZD-915 sensor may be E-type. Calibrate, then fix this.
+  max_temp: "480"         # hard trip (the gun's own range tops out at 480 C)
+  ramp_lo: "100"          # below this the cold duty cap applies
+  ramp_hi: "300"          # above this the hot duty cap applies
+  cold_cap_default: "55"
+  runaway_s: "60"
+  runaway_rise: "15"
+  valve_max_on: 15s
+
+esphome:
+  name: ${name}
+  friendly_name: Desolder Tool
+  on_boot:
+    priority: -100
+    then:
+      - climate.control:
+          id: gun
+          mode: "OFF"
+      - text_sensor.template.publish:
+          id: gun_status
+          state: "Off"
+
+esp32:
+  board: esp32-c3-devkitm-1
+  framework:
+    type: esp-idf
+
+logger:
+  # Default on the C3 is the USB Serial/JTAG port, so GPIO20 (UART0 RX) stays free for the trigger.
+  logs:
+    max31856: INFO          # 4 readings a second otherwise
+    sensor: INFO
+    pid.climate: INFO
+
+wifi:
+  networks:
+    - ssid: !secret wifi_ssid
+      password: !secret wifi_password
+      priority: 10
+      manual_ip:
+        static_ip: 192.168.2.244
+        gateway: 192.168.2.1
+        subnet: 255.255.255.0
+        dns1: 192.168.2.1
+    - ssid: !secret wifi_ssid_grow
+      password: !secret wifi_password_grow
+      priority: 0
+      manual_ip:
+        static_ip: 192.168.2.244
+        gateway: 192.168.2.1
+        subnet: 255.255.255.0
+        dns1: 192.168.2.1
+  ap:
+    ssid: "Desolder-Tool Fallback"
+    password: !secret desolder_tool_ap_password
+
+captive_portal:
+
+api:
+  encryption:
+    key: !secret desolder_tool_api_key
+
+ota:
+  - platform: esphome
+    # Bare encryption: reuses desolder_tool_api_key (house standard since 2026-09-20).
+    encryption:
+
+# The SuperMini's blue LED (GPIO8, lit when low): blinks while WiFi or HA is not connected.
+status_led:
+  pin:
+    number: GPIO8
+    inverted: true
+    ignore_strapping_warning: true
+
+spi:
+  clk_pin: GPIO10
+  mosi_pin: GPIO6
+  miso_pin:
+    number: GPIO7
+    # The pull-up is asked for, but on ESP-IDF the SPI driver does not keep it: a missing chip
+    # reads 0, which the tc filter below rejects.
+    mode:
+      input: true
+      pullup: true
+
+globals:
+  - id: last_tc_ms          # millis() of the last plausible thermocouple reading
+    type: uint32_t
+    initial_value: "0"
+  - id: last_activity_ms    # trigger press or gun switched on - feeds the idle-off timer
+    type: uint32_t
+    initial_value: "0"
+  - id: pid_request         # what the PID asks for, 0..1, before the safety gate
+    type: float
+    initial_value: "0"
+  - id: applied_duty        # what actually reaches the heater, 0..1
+    type: float
+    initial_value: "0"
+  - id: was_on
+    type: bool
+    initial_value: "false"
+  - id: watch_start_ms      # runaway check: when the current near-cap stretch began
+    type: uint32_t
+    initial_value: "0"
+  - id: watch_start_temp
+    type: float
+    initial_value: "0"
+
+script:
+  # The one place that decides the heater output. Runs on every PID write and every 100 ms.
+  - id: apply_heater
+    mode: queued
+    max_runs: 2
+    then:
+      - lambda: |-
+          const uint32_t now = millis();
+          const bool on = id(gun).mode != climate::CLIMATE_MODE_OFF;
+          const float t = id(tc).state;
+          const char *why = nullptr;
+          if (id(flt).state) why = "Fault: MAX31856 FLT (thermocouple open, short or out of range)";
+          else if (id(last_tc_ms) == 0 || now - id(last_tc_ms) > 1500) why = "Fault: no thermocouple reading";
+          else if (std::isnan(t)) why = "Fault: thermocouple reading invalid";
+          else if (t > ${max_temp}) why = "Fault: over ${max_temp} C";
+
+          float level = 0.0f;
+          float cap = 0.0f;
+          if (on && why == nullptr) {
+            const float c0 = id(cold_cap).state / 100.0f;
+            const float c1 = id(hot_cap).state / 100.0f;
+            float f = (t - ${ramp_lo}.0f) / (${ramp_hi}.0f - ${ramp_lo}.0f);
+            f = std::min(1.0f, std::max(0.0f, f));
+            cap = c0 + (c1 - c0) * f;
+            level = std::min(std::max(id(pid_request), 0.0f), cap);
+
+            // Runaway check: a long stretch near the cap must raise the temperature.
+            if (cap > 0.0f && level >= 0.9f * cap && t < id(gun).target_temperature - 50.0f) {
+              if (id(watch_start_ms) == 0) { id(watch_start_ms) = now; id(watch_start_temp) = t; }
+              else if (now - id(watch_start_ms) > ${runaway_s}000UL && t - id(watch_start_temp) < ${runaway_rise}.0f) {
+                why = "Fault: heating ${runaway_s} s without a ${runaway_rise} C rise";
+                level = 0.0f;
+              }
+            } else {
+              id(watch_start_ms) = 0;
+            }
+          } else {
+            id(watch_start_ms) = 0;
+          }
+
+          id(heater_pwm).set_level(level);
+          id(applied_duty) = level;
+
+          if (on && why != nullptr) {
+            auto call = id(gun).make_call();
+            call.set_mode(climate::CLIMATE_MODE_OFF);
+            call.perform();
+            ESP_LOGW("desolder", "Heater tripped: %s", why);
+            id(gun_status).publish_state(why);
+            return;
+          }
+
+          // Status line (published only when it changes).
+          std::string s;
+          if (!on) {
+            const std::string &cur = id(gun_status).state;
+            s = (cur.rfind("Fault", 0) == 0 || cur.rfind("Idle", 0) == 0) ? cur : std::string("Off");
+          } else if (std::fabs(t - id(gun).target_temperature) <= 10.0f) {
+            s = "Ready";
+          } else {
+            s = t < id(gun).target_temperature ? "Heating" : "Cooling";
+          }
+          if (s != id(gun_status).state) id(gun_status).publish_state(s);
+
+  # Closes the valve after ${valve_max_on} however it was opened.
+  - id: valve_guard
+    mode: restart
+    then:
+      - delay: ${valve_max_on}
+      - switch.turn_off: vac_valve
+
+interval:
+  - interval: 100ms
+    then:
+      - script.execute: apply_heater
+  - interval: 5s
+    then:
+      - lambda: |-
+          const bool on = id(gun).mode != climate::CLIMATE_MODE_OFF;
+          const uint32_t now = millis();
+          if (on && !id(was_on)) id(last_activity_ms) = now;   // just switched on
+          id(was_on) = on;
+          const float mins = id(idle_off).state;
+          if (on && mins > 0 && now - id(last_activity_ms) > (uint32_t) (mins * 60000.0f)) {
+            auto call = id(gun).make_call();
+            call.set_mode(climate::CLIMATE_MODE_OFF);
+            call.perform();
+            ESP_LOGI("desolder", "Idle off after %.0f min without a trigger press", mins);
+            id(gun_status).publish_state("Idle off");
+          }
+
+sensor:
+  - platform: max31856
+    id: tc
+    name: Tip Temperature (raw)
+    internal: true
+    cs_pin: GPIO5
+    thermocouple_type: ${tc_type}
+    mains_filter: 60Hz
+    update_interval: 250ms
+    filters:
+      # A missing or unwired MAX31856 reads all zeros (the SPI driver drops the MISO pull-up), so
+      # an exact 0 is "no sensor", not 0 C. Anything below 1 C or above 700 C is dropped too: the
+      # PID gets no update, the reading goes stale after 1.5 s and the heater is held off.
+      - lambda: |-
+          if (std::isnan(x) || x == 0.0f || x < 1.0f || x > 700.0f) return {};
+          return x + id(tc_offset).state;
+    on_value:
+      then:
+        - lambda: id(last_tc_ms) = millis();
+
+  - platform: copy
+    source_id: tc
+    name: Tip Temperature
+    filters:
+      - throttle_average: 1s
+
+  - platform: template
+    name: Heater Duty
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    update_interval: 1s
+    lambda: return id(applied_duty) * 100.0f;
+
+  - platform: pid
+    name: PID Request
+    climate_id: gun
+    type: HEAT
+
+  - platform: wifi_signal
+    name: WiFi Signal
+    update_interval: 60s
+  - platform: uptime
+    name: Uptime
+
+climate:
+  - platform: pid
+    id: gun
+    name: Gun
+    sensor: tc
+    default_target_temperature: 350°C
+    heat_output: heater_request
+    visual:
+      min_temperature: 100°C
+      max_temperature: 450°C
+      temperature_step: 5
+    # Starting values for a small, fast ceramic heater - run "PID Autotune" and paste its result here.
+    control_parameters:
+      kp: 0.04
+      ki: 0.002
+      kd: 0.05
+      min_integral: 0
+      max_integral: 0.6
+      output_averaging_samples: 2
+      derivative_averaging_samples: 4
+
+output:
+  - platform: template
+    id: heater_request
+    type: float
+    write_action:
+      - lambda: id(pid_request) = state;
+      - script.execute: apply_heater
+  # Slow PWM: the 2.2k gate resistor (needed so FLT can override the gate) switches Q1 slowly,
+  # so a 0.5 s period keeps its switching loss negligible. The gun's thermal mass smooths it.
+  - platform: slow_pwm
+    id: heater_pwm
+    pin: GPIO1
+    period: 500ms
+
+binary_sensor:
+  - platform: gpio
+    id: trig
+    name: Trigger
+    pin:
+      number: GPIO20
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+    filters:
+      - delayed_on: 20ms
+      - delayed_off: 20ms
+    on_press:
+      - lambda: id(last_activity_ms) = millis();
+      - if:
+          condition:
+            switch.is_on: vacuum_on_trigger
+          then:
+            - switch.turn_on: vac_valve
+    on_release:
+      - switch.turn_off: vac_valve
+
+  - platform: gpio
+    id: flt
+    name: Thermocouple Fault
+    device_class: problem
+    pin:
+      number: GPIO3
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+    on_press:
+      - script.execute: apply_heater
+
+switch:
+  - platform: gpio
+    id: vac_valve
+    name: Vacuum Valve
+    pin: GPIO0
+    restore_mode: ALWAYS_OFF
+    on_turn_on:
+      - script.execute: valve_guard
+    on_turn_off:
+      - script.stop: valve_guard
+
+  - platform: template
+    id: vacuum_on_trigger
+    name: Vacuum On Trigger
+    icon: mdi:vacuum
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    entity_category: config
+
+number:
+  - platform: template
+    id: idle_off
+    name: Idle Off
+    unit_of_measurement: min
+    min_value: 0
+    max_value: 120
+    step: 1
+    initial_value: 20
+    optimistic: true
+    restore_value: true
+    entity_category: config
+  - platform: template
+    id: tc_offset
+    name: Thermocouple Offset
+    unit_of_measurement: "°C"
+    min_value: -50
+    max_value: 50
+    step: 0.5
+    initial_value: 0
+    optimistic: true
+    restore_value: true
+    entity_category: config
+  - platform: template
+    id: cold_cap
+    name: Max Duty Cold
+    unit_of_measurement: "%"
+    min_value: 10
+    max_value: 100
+    step: 1
+    initial_value: ${cold_cap_default}
+    optimistic: true
+    restore_value: true
+    entity_category: config
+  - platform: template
+    id: hot_cap
+    name: Max Duty Hot
+    unit_of_measurement: "%"
+    min_value: 10
+    max_value: 100
+    step: 1
+    # 55 % = the stock 18 V station's power from 24 V. Raise toward 100 % (the 80 W label) only
+    # once the heater has proved it copes - 24 V guns are reported to burn out sooner.
+    initial_value: 55
+    optimistic: true
+    restore_value: true
+    entity_category: config
+
+button:
+  - platform: template
+    name: PID Autotune
+    entity_category: config
+    on_press:
+      - climate.pid.autotune: gun
+  - platform: restart
+    name: Restart
+
+text_sensor:
+  - platform: template
+    id: gun_status
+    name: Status
+    icon: mdi:information-outline
+  - platform: version
+    name: ESPHome Version
