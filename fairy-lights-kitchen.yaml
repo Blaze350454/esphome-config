@@ -1,6 +1,7 @@
 # Fairy Lights Kitchen - warm-white 5 V USB fairy string, dimmed by an ESP32-C3 SuperMini.
 # GPIO0 -> 220R -> IRLB8721 gate (10K gate pull-down), low-side switch on the string's minus.
 # Drawing: Schematic App "Fairy Light Controllers" (stripboard). Created 2026-12-05.
+# 2026-12-08: Breathe/Pulse/Flash folded into one slider-driven Custom pattern; Candle got sliders.
 #
 # Boot is safe: GPIO0 is not a strapping pin on the C3, and the 10K pull-down holds the
 # gate low until the light restores, so the string stays dark through a flash or reboot.
@@ -71,30 +72,151 @@ light:
     default_transition_length: 1s
     gamma_correct: 2.8
     effects:
-      - pulse:
-          name: Breathe
-          transition_length: 2.5s
-          update_interval: 2.5s
-          min_brightness: 5%
-          max_brightness: 100%
-      - pulse:
-          name: Pulse
-          transition_length: 0.5s
-          update_interval: 0.5s
-          min_brightness: 10%
-          max_brightness: 100%
-      - strobe:
-          name: Flash
-          colors:
-            - state: true
-              brightness: 100%
-              duration: 250ms
-            - state: false
-              duration: 250ms
-      - flicker:
+      # One pattern for everything that used to be Breathe / Pulse / Flash. The five sliders below
+      # shape it: fade up to Bright, hold On time, fade down to Dim, hold Off time, repeat.
+      # Breathe = 100/5/2.5/0/0, Pulse = 100/10/0.5/0/0, Flash = 100/0/0/0.25/0.25 (named presets
+      # in Home Assistant set these). All five at "no time" = steady at Bright.
+      - lambda:
+          name: Custom
+          update_interval: 20ms
+          lambda: |-
+            static uint32_t start = 0;
+            if (initial_run) start = millis();
+            const float hi = id(fairy_bright).state / 100.0f;
+            const float lo = id(fairy_dim).state / 100.0f;
+            const uint32_t fade = (uint32_t) (id(fairy_fade).state * 1000.0f);
+            const uint32_t on = (uint32_t) (id(fairy_on).state * 1000.0f);
+            const uint32_t off = (uint32_t) (id(fairy_off).state * 1000.0f);
+            const uint32_t total = 2 * fade + on + off;
+            float level = hi;
+            if (total > 0) {
+              uint32_t t = (millis() - start) % total;
+              if (t < fade) {                       // rising, eased like a light transition
+                float x = (float) t / fade;
+                level = lo + (hi - lo) * (1.0f - cosf(x * M_PI)) / 2.0f;
+              } else if ((t -= fade) < on) {
+                level = hi;
+              } else if ((t -= on) < fade) {        // falling
+                float x = (float) t / fade;
+                level = hi - (hi - lo) * (1.0f - cosf(x * M_PI)) / 2.0f;
+              } else {
+                level = lo;
+              }
+            }
+            // Never send 0: a brightness of 0 would switch the light off and end the effect.
+            // 0.001 through gamma 2.8 is no light at all.
+            if (level < 0.001f) level = 0.001f;
+            auto call = id(fairy).turn_on();
+            call.set_brightness(level);
+            call.set_transition_length(0);
+            call.set_publish(false);
+            call.set_save(false);
+            call.perform();
+      # Candle flickers around the brightness set on the light itself. Intensity = how deep the
+      # dips go; Speed = how fast it moves (3 matches the old fixed candle: alpha 94 %, 12 %).
+      - lambda:
           name: Candle
-          alpha: 94%
-          intensity: 12%
+          update_interval: 16ms
+          lambda: |-
+            const float base = id(fairy).remote_values.get_brightness();
+            const float cur = id(fairy).current_values.get_brightness();
+            const float alpha = 0.98f - (id(candle_speed).state - 1.0f) * 0.02f;
+            float r = random_float() * 2.0f - 1.0f;
+            float level = base * (1.0f - alpha) + cur * alpha + r * r * r * id(candle_intensity).state / 100.0f;
+            if (level < 0.001f) level = 0.001f;
+            if (level > 1.0f) level = 1.0f;
+            auto call = id(fairy).turn_on();
+            call.set_brightness(level);
+            call.set_transition_length(0);
+            call.set_publish(false);
+            call.set_save(false);
+            call.perform();
+
+# Pattern and candle sliders. Restored after a reboot; Home Assistant presets write the first five.
+number:
+  - platform: template
+    name: Bright level
+    id: fairy_bright
+    icon: mdi:brightness-7
+    optimistic: true
+    restore_value: true
+    initial_value: 100
+    min_value: 1
+    max_value: 100
+    step: 1
+    unit_of_measurement: "%"
+    mode: slider
+  - platform: template
+    name: Dim level
+    id: fairy_dim
+    icon: mdi:brightness-4
+    optimistic: true
+    restore_value: true
+    initial_value: 5
+    min_value: 0
+    max_value: 100
+    step: 1
+    unit_of_measurement: "%"
+    mode: slider
+  - platform: template
+    name: Fade time
+    id: fairy_fade
+    icon: mdi:transition
+    optimistic: true
+    restore_value: true
+    initial_value: 2.5
+    min_value: 0
+    max_value: 10
+    step: 0.05
+    unit_of_measurement: s
+    mode: slider
+  - platform: template
+    name: On time
+    id: fairy_on
+    icon: mdi:timer-sand-full
+    optimistic: true
+    restore_value: true
+    initial_value: 0
+    min_value: 0
+    max_value: 10
+    step: 0.05
+    unit_of_measurement: s
+    mode: slider
+  - platform: template
+    name: Off time
+    id: fairy_off
+    icon: mdi:timer-sand-empty
+    optimistic: true
+    restore_value: true
+    initial_value: 0
+    min_value: 0
+    max_value: 10
+    step: 0.05
+    unit_of_measurement: s
+    mode: slider
+  - platform: template
+    name: Candle intensity
+    id: candle_intensity
+    icon: mdi:candle
+    optimistic: true
+    restore_value: true
+    initial_value: 12
+    min_value: 0
+    max_value: 50
+    step: 1
+    unit_of_measurement: "%"
+    mode: slider
+  - platform: template
+    name: Candle speed
+    id: candle_speed
+    icon: mdi:speedometer
+    optimistic: true
+    restore_value: true
+    initial_value: 3
+    min_value: 1
+    max_value: 10
+    step: 1
+    mode: slider
 
 sensor:
   - platform: wifi_signal
