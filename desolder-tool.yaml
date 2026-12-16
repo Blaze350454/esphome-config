@@ -1,9 +1,12 @@
 # Desolder Tool - Anesty ZD-915 desoldering gun on an ESP32-C3 SuperMini (PID controller).
-# Hardware: Schematic App "Desolder Tool" (one 74 x 100 stripboard, commit 6b01aae, 2026-12-06).
+# Hardware: Schematic App "Desolder Tool" (one 74 x 100 stripboard, 2026-12-06; cutoff relay K1
+# added 2026-12-16, Schematic App 506e94a).
 #   GPIO5 CS, GPIO6 MOSI, GPIO7 MISO, GPIO10 SCK -> MAX31856 (thermocouple)
 #   GPIO3  <- MAX31856 FLT (open drain, low = fault; also clamps the heater gate via D1 in hardware)
 #   GPIO20 <- gun trigger (to GND)        GPIO1 -> R1 2.2k -> Q1 IRLB3034 heater (R2 100k pull-down)
 #   GPIO0  -> R3 100R -> Q2 IRLB3034 vacuum solenoid (R4 100k pull-down)     GPIO8 = board LED
+#   GPIO4  -> R5 100R -> Q3 IRLB3034 -> coil of K1, the 24 V relay in the +24 V heater feed
+#             (R6 100k pull-down, so K1 is open at boot and through any reset)
 # Created 2026-12-06.
 #
 # Safety, in order of what acts first:
@@ -11,14 +14,20 @@
 #   2. Firmware gate (every 100 ms and on every PID write): heater output is 0 unless the gun is
 #      ON, the last good thermocouple reading is < 1.5 s old, FLT is clear and the tip is below
 #      ${max_temp} C. A fault also switches the gun OFF and names the reason in "Status".
-#   3. Runaway check: more than 50 C below target and heating near the duty cap for ${runaway_s} s
+#   3. Cutoff relay K1: closed only while the gun is ON with no fault, and opened 200 ms after the
+#      heater goes to 0 on any trip or switch-off, so in normal use it never breaks current. It
+#      cuts what the gate cannot: a shorted Q1, or a heater leaking to the earthed tip.
+#   4. Stuck-on check: with the heater at 0 % for ${stuck_grace_s} s the tip can only cool. A rise of
+#      ${stuck_rise} C above the lowest reading since then opens K1 at once and switches the gun OFF.
+#   5. Runaway check: more than 50 C below target and heating near the duty cap for ${runaway_s} s
 #      without a ${runaway_rise} C rise trips it (thermocouple fallen out of the heater).
-#   4. Idle off: no trigger press for "Idle Off" minutes switches the gun off.
-#   5. Boot: the gun always starts OFF; R2 / R4 hold both gates low until firmware runs.
-#   6. Duty cap: ${cold_cap_default} % below ${ramp_lo} C (cold heater ~1.45 ohm = 16.5 A at 24 V), rising to the
+#   6. Idle off: no trigger press for "Idle Off" minutes switches the gun off.
+#   7. Boot: the gun always starts OFF; R2 / R4 / R6 hold all three gates low until firmware runs.
+#   8. Duty cap: ${cold_cap_default} % below ${ramp_lo} C (cold heater ~1.45 ohm = 16.5 A at 24 V), rising to the
 #      "Max Duty Hot" number by ${ramp_hi} C. Both caps are adjustable in HA.
 # Not covered: a HUNG (not reset) ESP stops requesting conversions, so FLT goes blind to
-# over-temperature. The task watchdog normally resets a hung C3, and a reset is safe.
+# over-temperature, and K1 stays as it was. The task watchdog normally resets a hung C3, and a
+# reset is safe: it drops K1 too.
 
 substitutions:
   name: desolder-tool
@@ -29,6 +38,8 @@ substitutions:
   cold_cap_default: "55"
   runaway_s: "60"
   runaway_rise: "15"
+  stuck_grace_s: "5"      # stuck-on check: seconds at 0 % before the tip must stop rising
+  stuck_rise: "20"        # ... and how far above its lowest reading it may then climb
   valve_max_on: 15s
 
 esphome:
@@ -129,6 +140,18 @@ globals:
   - id: watch_start_temp
     type: float
     initial_value: "0"
+  - id: relay_closed_ms     # millis() when K1 was last closed
+    type: uint32_t
+    initial_value: "0"
+  - id: relay_open_req_ms   # when K1 was first wanted open (0 = not waiting to open it)
+    type: uint32_t
+    initial_value: "0"
+  - id: zero_since_ms       # stuck-on check: when the heater went to 0 % (0 = it is not at 0 %)
+    type: uint32_t
+    initial_value: "0"
+  - id: zero_min_temp       # stuck-on check: lowest tip reading since the grace time ran out
+    type: float
+    initial_value: "NAN"
 
 script:
   # The one place that decides the heater output. Runs on every PID write and every 100 ms.
@@ -170,8 +193,61 @@ script:
             id(watch_start_ms) = 0;
           }
 
+          // Cutoff relay K1 (GPIO4) in the +24 V heater feed. It closes before any heat; the heater
+          // gets nothing until it has been closed 100 ms, so the contacts never make under load.
+          const bool want_relay = on && why == nullptr;
+          if (want_relay) {
+            id(relay_open_req_ms) = 0;
+            if (!id(heater_relay).state) {
+              id(heater_relay).turn_on();
+              id(relay_closed_ms) = now;
+            }
+            if (now - id(relay_closed_ms) < 100) level = 0.0f;
+          }
+
+          // Stuck-on check: once the heater has been at 0 % for ${stuck_grace_s} s the tip can only
+          // cool. Climbing ${stuck_rise} C above its lowest reading since then means the heater is
+          // powered anyway (Q1 shorted, or the heater leaking to the earthed tip).
+          bool stuck = false;
+          if (level > 0.0f || std::isnan(t)) {
+            id(zero_since_ms) = 0;
+          } else if (id(zero_since_ms) == 0) {
+            id(zero_since_ms) = now;
+            id(zero_min_temp) = NAN;
+          } else if (now - id(zero_since_ms) > ${stuck_grace_s}000UL) {
+            if (std::isnan(id(zero_min_temp)) || t < id(zero_min_temp)) id(zero_min_temp) = t;
+            else if (t - id(zero_min_temp) > ${stuck_rise}.0f) stuck = true;
+          }
+
           id(heater_pwm).set_level(level);
           id(applied_duty) = level;
+
+          if (stuck) {
+            // The PWM is already 0, so the relay opens now, under load: this is what it is for.
+            id(heater_relay).turn_off();
+            id(relay_open_req_ms) = 0;
+            id(zero_since_ms) = 0;            // re-arms: a tip that keeps rising trips again
+            const char *stuck_why = "Fault: tip heating with the heater at 0 % (Q1 shorted?) - relay opened";
+            if (on) {
+              auto call = id(gun).make_call();
+              call.set_mode(climate::CLIMATE_MODE_OFF);
+              call.perform();
+            }
+            if (id(gun_status).state != stuck_why) {
+              ESP_LOGE("desolder", "Heater tripped: %s", stuck_why);
+              id(gun_status).publish_state(stuck_why);
+            }
+            return;
+          }
+
+          // Opening: only once the heater has been off for 200 ms, so K1 does not break current.
+          if (!want_relay && id(heater_relay).state) {
+            if (id(relay_open_req_ms) == 0) id(relay_open_req_ms) = now;
+            else if (now - id(relay_open_req_ms) >= 200) {
+              id(heater_relay).turn_off();
+              id(relay_open_req_ms) = 0;
+            }
+          }
 
           if (on && why != nullptr) {
             auto call = id(gun).make_call();
@@ -336,7 +412,20 @@ binary_sensor:
     on_press:
       - script.execute: apply_heater
 
+  # What K1 is doing. The relay itself is internal: only apply_heater drives it.
+  - platform: template
+    name: Heater Relay
+    icon: mdi:electric-switch
+    lambda: return id(heater_relay).state;
+
 switch:
+  # Cutoff relay K1 (GPIO4 -> R5 100R -> Q3 IRLB3034 -> 24 V coil). Internal, so HA cannot close it.
+  - platform: gpio
+    id: heater_relay
+    pin: GPIO4
+    internal: true
+    restore_mode: ALWAYS_OFF
+
   - platform: gpio
     id: vac_valve
     name: Vacuum Valve
