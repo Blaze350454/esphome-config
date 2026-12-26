@@ -31,7 +31,9 @@
 
 substitutions:
   name: desolder-tool
-  tc_type: "K"            # UNCONFIRMED - the ZD-915 sensor may be E-type. Calibrate, then fix this.
+  tc_type: "J"            # Boiling-water test 2026-12-26: 4.3 mV, so not K; J (or E if the sensor
+                          # stayed under 100 C). An E sensor read as J reads high, so the gun
+                          # under-heats: safe. Confirm with the 63/37 melt test (melts at 183 C).
   max_temp: "480"         # hard trip (the gun's own range tops out at 480 C)
   ramp_lo: "100"          # below this the cold duty cap applies
   ramp_hi: "300"          # above this the hot duty cap applies
