@@ -8,7 +8,7 @@ substitutions:
   drain_ha_late_s: "90"      # connected, but has not started the pump this long after FULL
   drain_dead_float_s: "180"  # EMPTY never read wet: stop this long after FULL clears
   drain_max_run_s: "2400"    # longest pump run (HA gives up and alerts at 30 min)
-  drain_rest_s: "3600"       # then no start by the board for this long
+  drain_rest_s: "3600"       # still FULL after that: no start by the board for this long
   reboot_no_ha_s: "900"      # restart the board after this long without HA
 
 esp32:
@@ -145,7 +145,8 @@ switch:
 #          and was switched off while FULL is still wet stays off as long as HA is connected.
 #   STOP   EMPTY dry, for a run the board started or once HA is gone. FULL wins over EMPTY: wet FULL
 #          with dry EMPTY means the EMPTY float is dead.
-#   LIMIT  any run, also one by hand, ends after drain_max_run_s.
+#   LIMIT  any run, also one by hand, ends after drain_max_run_s. If the table is still FULL then,
+#          pumping did not help, and the board waits drain_rest_s before it tries again.
 #   REBOOT without HA the board restarts every reboot_no_ha_s, but not while the pump runs or rests.
 # Tested on a simulated board: D:\Claude\Knowledge\grow\drain-test\ (README there).
 interval:
@@ -155,7 +156,8 @@ interval:
           static uint32_t ha_gone = 0, run = 0, rest = 0, waited = 0, clear = 0;
           static bool ran = false, mine = false, saw_wet = false;
 
-          // (true) = only a client that reads states, so a log viewer does not count as HA
+          // (true) = only clients that read states. "esphome logs" does too, unless started with
+          // --no-states: an open log window looks like HA, so FULL then waits drain_ha_late_s.
           const bool ha = api::global_api_server->is_connected(true);
           const bool full = id(table_drain_full_irrigation_tent).state;
           const bool wet = id(table_drain_empty_irrigation_tent).state;
@@ -170,7 +172,7 @@ interval:
             clear = full ? 0 : clear + 1;
             if (run >= ${drain_max_run_s}) {
               ESP_LOGW("drain", "Pump off: longest run reached");
-              rest = ${drain_rest_s};
+              if (full) rest = ${drain_rest_s};
               id(table_drain_pump_irrigation_tent).turn_off();
             } else if ((mine || alone) && !full && !wet && (saw_wet || clear >= ${drain_dead_float_s})) {
               ESP_LOGW("drain", "Pump off: table is empty");
