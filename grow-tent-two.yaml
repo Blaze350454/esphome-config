@@ -32,7 +32,9 @@ wifi:
 captive_portal:
 
 logger:
-  level: VERY_VERBOSE
+  # 2026-12-28: logs over Wi-Fi only. Both serial ports of this chip share pins with the mux select
+  # lines (USB = GPIO18/19, UART0 = GPIO20/21). Level was VERY_VERBOSE, left over from debugging.
+  baud_rate: 0
 
 api:
   encryption:

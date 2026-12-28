@@ -2,6 +2,15 @@ esphome:
   name: grow-tent-one
   friendly_name: grow-tent-one
 
+# Times for the table drain backup (see "interval:" below), in seconds
+substitutions:
+  drain_ha_gone_s: "60"      # Home Assistant counts as gone after this long
+  drain_ha_late_s: "90"      # connected, but has not started the pump this long after FULL
+  drain_dead_float_s: "180"  # EMPTY never read wet: stop this long after FULL clears
+  drain_max_run_s: "2400"    # longest pump run (HA gives up and alerts at 30 min)
+  drain_rest_s: "3600"       # then no start by the board for this long
+  reboot_no_ha_s: "900"      # restart the board after this long without HA
+
 esp32:
   board: esp32-c3-devkitm-1
   framework:
@@ -12,6 +21,7 @@ logger:
   hardware_uart: UART0
 
 api:
+  reboot_timeout: 0s  # 2026-12-28: the drain backup below does this, but never in the middle of a drain
   encryption:
     key: !secret grow_tent_one_api_key
 
@@ -23,6 +33,7 @@ ota:
     encryption:
 
 wifi:
+  reboot_timeout: 0s  # 2026-12-28: same as under api
   # Grow-area AP (GT784WN bridge @ 192.168.2.250, 2026-07-10) preferred;
   # main router kept as fallback - ESPHome falls back automatically if the AP is down.
   networks:
@@ -116,12 +127,7 @@ switch:
     name: "Table Drain Pump"
     pin: GPIO10
     id: table_drain_pump_irrigation_tent
-    on_turn_on:
-      - lambda: |-
-          id(manual_table_drain_pump_irrigation_tent_switch_override) = true;
-    on_turn_off:
-      - lambda: |-
-          id(manual_table_drain_pump_irrigation_tent_switch_override) = true;
+    restore_mode: ALWAYS_OFF
 
   # 2026-10-30: was the spare "Extra Relay". Switches the humidifier fan's +12 V (HW-083B buck
   # OUT+ -> COM, NO -> fan yellow); fan ground stays common with the ESP.
@@ -133,12 +139,64 @@ switch:
     id: humidifier_fan_power
     restore_mode: ALWAYS_OFF
 
-################ Globals ################
-globals:
-  - id: manual_table_drain_pump_irrigation_tent_switch_override
-    type: bool
-    restore_value: no
-    initial_value: 'false'
+################ Table drain backup (2026-12-28) ################
+# Home Assistant runs the drain pump. The board steps in only when HA can't:
+#   START  table FULL and HA gone, or HA connected but nothing has started the pump. A pump that ran
+#          and was switched off while FULL is still wet stays off as long as HA is connected.
+#   STOP   EMPTY dry, for a run the board started or once HA is gone. FULL wins over EMPTY: wet FULL
+#          with dry EMPTY means the EMPTY float is dead.
+#   LIMIT  any run, also one by hand, ends after drain_max_run_s.
+#   REBOOT without HA the board restarts every reboot_no_ha_s, but not while the pump runs or rests.
+# Tested on a simulated board: D:\Claude\Knowledge\grow\drain-test\ (README there).
+interval:
+  - interval: 1s
+    then:
+      - lambda: |-
+          static uint32_t ha_gone = 0, run = 0, rest = 0, waited = 0, clear = 0;
+          static bool ran = false, mine = false, saw_wet = false;
+
+          // (true) = only a client that reads states, so a log viewer does not count as HA
+          const bool ha = api::global_api_server->is_connected(true);
+          const bool full = id(table_drain_full_irrigation_tent).state;
+          const bool wet = id(table_drain_empty_irrigation_tent).state;
+          ha_gone = ha ? 0 : ha_gone + 1;
+          if (rest > 0) rest--;
+          const bool alone = ha_gone >= ${drain_ha_gone_s};
+
+          if (id(table_drain_pump_irrigation_tent).state) {
+            run++;
+            ran = true;
+            if (wet) saw_wet = true;
+            clear = full ? 0 : clear + 1;
+            if (run >= ${drain_max_run_s}) {
+              ESP_LOGW("drain", "Pump off: longest run reached");
+              rest = ${drain_rest_s};
+              id(table_drain_pump_irrigation_tent).turn_off();
+            } else if ((mine || alone) && !full && !wet && (saw_wet || clear >= ${drain_dead_float_s})) {
+              ESP_LOGW("drain", "Pump off: table is empty");
+              id(table_drain_pump_irrigation_tent).turn_off();
+            }
+            return;
+          }
+
+          run = clear = 0;
+          mine = saw_wet = false;
+          if (full) {
+            waited++;
+          } else {
+            waited = 0;
+            ran = false;
+          }
+          if (rest > 0) return;
+
+          if (ha_gone >= ${reboot_no_ha_s} && !api::global_api_server->is_connected()) {
+            ESP_LOGW("drain", "No Home Assistant for a long time: restarting the board");
+            App.safe_reboot();
+          } else if (full && (alone || (!ran && waited >= ${drain_ha_late_s}))) {
+            ESP_LOGW("drain", "Pump on: table FULL and Home Assistant %s", ha ? "did not react" : "is gone");
+            mine = true;
+            id(table_drain_pump_irrigation_tent).turn_on();
+          }
 
 ################ Binary Sensors ################
 binary_sensor:
