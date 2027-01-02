@@ -275,7 +275,7 @@ sensor:
      update_interval: 10s
 
    - platform: adc
-     pin: GPIO34
+     pin: GPIO35
      name: "Pressure Pre-Regulator"
      id: pressure_pre_regulator_irrigation_tent
      attenuation: 12db
@@ -294,7 +294,10 @@ sensor:
            send_every: 1
        # 2026-10-24 (user): the dead 0-30 psi pre transducer is replaced by a
        # 0-60 psi unit. Same 0.5-4.5 V signal through the same 10k/20k divider,
-       # so only the span changes, 30 -> 60. Post (GPIO35) stays 0-30.
+       # so only the span changes, 30 -> 60. Post stays 0-30.
+       # 2027-01-02 (user): the two sensor cables land on the opposite inputs, so
+       # the pins are swapped here: pre = GPIO35, post = GPIO34. The pre unit had
+       # been showing as Post at half its real pressure (0-60 unit, 0-30 span).
        - lambda: |-
            if (x < 0.20f) return NAN;
            float psi = (x - 0.333f) / (3.0f - 0.333f) * 60.0f;
@@ -305,7 +308,7 @@ sensor:
      accuracy_decimals: 1
 
    - platform: adc
-     pin: GPIO35
+     pin: GPIO34
      name: "Pressure Post-Regulator"
      id: pressure_post_regulator_irrigation_tent
      attenuation: 12db
